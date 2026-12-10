@@ -950,7 +950,8 @@ impl MainWindow {
         let pending = hosting.pending_request();
         let showing = self.request_dialog.borrow().is_some();
         match (pending, showing) {
-            (Some(request), false) if self.answered_request.get() != Some(request.id) => self.show_request(&request),
+            // While a request is accepted automatically there is nothing to ask.
+            (Some(request), false) if self.answered_request.get() != Some(request.id) && !hosting.is_approving() => self.show_request(&request),
             (None, true) => {
                 if let Some(dialog) = self.request_dialog.borrow_mut().take() {
                     dialog.force_close();
@@ -1257,6 +1258,41 @@ pub fn present_preferences(parent: &Rc<MainWindow>) {
     });
     connection.add(&folder);
     page.add(&connection);
+
+    let sharing = adw::PreferencesGroup::new();
+    sharing.set_title(&tr("Share this computer"));
+    sharing.set_description(Some(&tr("Anyone with this computer's ID and password can connect. Keep the password private.")));
+    let on_launch = adw::SwitchRow::builder()
+        .title(tr("Start sharing when LinuxViewer opens"))
+        .subtitle(tr("The ID and password are ready without pressing Start sharing."))
+        .active(settings_now.start_sharing_on_launch)
+        .build();
+    on_launch.connect_active_notify(|row| {
+        let active = row.is_active();
+        settings::update(|s| s.start_sharing_on_launch = active);
+    });
+    sharing.add(&on_launch);
+    let accept_choices = gtk::StringList::new(&[&tr("Ask every time"), &tr("Allow viewing"), &tr("Allow control")]);
+    let accept = adw::ComboRow::builder()
+        .title(tr("Incoming connections"))
+        .subtitle(tr("Without asking, the screen is shared as soon as the other computer connects. The desktop may still ask once which screen to share."))
+        .model(&accept_choices)
+        .build();
+    accept.set_selected(match settings_now.auto_accept {
+        settings::AutoAccept::Ask => 0,
+        settings::AutoAccept::View => 1,
+        settings::AutoAccept::Control => 2,
+    });
+    accept.connect_selected_notify(|row| {
+        let value = match row.selected() {
+            1 => settings::AutoAccept::View,
+            2 => settings::AutoAccept::Control,
+            _ => settings::AutoAccept::Ask,
+        };
+        settings::update(|s| s.auto_accept = value);
+    });
+    sharing.add(&accept);
+    page.add(&sharing);
 
     let updates = adw::PreferencesGroup::new();
     updates.set_title(&tr("Updates"));

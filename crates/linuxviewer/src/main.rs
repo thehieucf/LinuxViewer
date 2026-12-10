@@ -170,6 +170,9 @@ fn main() -> glib::ExitCode {
             glib::Propagation::Stop
         });
         main.window.present();
+        if settings::get().start_sharing_on_launch {
+            main.models().1.start();
+        }
         update::watch(&main);
         MAIN.with(|m| *m.borrow_mut() = Some(main));
     });

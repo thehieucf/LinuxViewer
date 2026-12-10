@@ -6,6 +6,19 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// What happens when another computer connects with the right password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoAccept {
+    /// Ask every time (the default).
+    #[default]
+    Ask,
+    /// Share the screen without asking; control stays off.
+    View,
+    /// Share the screen and allow mouse and keyboard without asking.
+    Control,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -30,6 +43,10 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// Newest release already announced by a desktop notification.
     pub notified_update: Option<String>,
+    /// Start incoming access as soon as LinuxViewer opens.
+    pub start_sharing_on_launch: bool,
+    /// Approve incoming connections without the confirmation dialog.
+    pub auto_accept: AutoAccept,
 }
 
 impl Default for Settings {
@@ -50,6 +67,8 @@ impl Default for Settings {
             portal_restore_token: None,
             check_for_updates: true,
             notified_update: None,
+            start_sharing_on_launch: false,
+            auto_accept: AutoAccept::Ask,
         }
     }
 }

@@ -1,6 +1,10 @@
 # Build output
 /target/
 /dist/
+# makepkg output (cd packaging && makepkg)
+/packaging/pkg/
+/packaging/src/
+/packaging/*.pkg.tar.zst
 
 # Original Mac sources are kept only as a local reference
 /MacViewer/

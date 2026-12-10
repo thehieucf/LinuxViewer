@@ -16,7 +16,7 @@ use super::capture::{self, x11::X11Capture, PortalSession, RawFrame};
 use super::inject::{InjectBackend, InputController, PortalBackend, UinputBackend, XTestBackend};
 use crate::i18n::{tr, trf};
 use crate::runtime;
-use crate::settings;
+use crate::settings::{self, AutoAccept};
 use crate::tools::{SessionTools, ToolsBackend};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,14 +366,25 @@ impl HostingModel {
                 self.notify();
             }
             HostEvent::Request(request) => {
+                let auto_accept = settings::get().auto_accept;
                 {
                     let mut state = self.state.borrow_mut();
                     state.pending_side_switch = None;
                     state.pending_request = Some(request);
                     state.phase = HostPhase::AwaitingApproval;
-                    state.status = "An incoming connection needs your approval.".into();
+                    state.status = if auto_accept == AutoAccept::Ask {
+                        "An incoming connection needs your approval.".into()
+                    } else {
+                        "Accepting the incoming connection automatically…".into()
+                    };
                 }
-                self.notify();
+                match auto_accept {
+                    AutoAccept::Ask => self.notify(),
+                    // If this fails, the request stays pending and the
+                    // approval dialog appears as usual.
+                    AutoAccept::View => self.approve(false),
+                    AutoAccept::Control => self.approve(true),
+                }
             }
             HostEvent::Connected(request) => {
                 {

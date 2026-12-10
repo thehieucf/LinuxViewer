@@ -391,5 +391,13 @@ static VIETNAMESE: &[(&str, &str)] = &[
     ("Open the release page to download the new version.", "Mở trang phát hành để tải phiên bản mới."),
     ("Updates", "Cập nhật"),
     ("Notify about new versions", "Thông báo khi có phiên bản mới"),
+    // Unattended sharing
+    ("Anyone with this computer's ID and password can connect. Keep the password private.", "Ai có ID và mật khẩu của máy này đều kết nối được. Hãy giữ kín mật khẩu."),
+    ("Start sharing when LinuxViewer opens", "Tự bắt đầu chia sẻ khi mở LinuxViewer"),
+    ("The ID and password are ready without pressing Start sharing.", "ID và mật khẩu có sẵn ngay, không cần bấm Bắt đầu chia sẻ."),
+    ("Ask every time", "Luôn hỏi"),
+    ("Incoming connections", "Kết nối đến"),
+    ("Without asking, the screen is shared as soon as the other computer connects. The desktop may still ask once which screen to share.", "Khi không hỏi, màn hình được chia sẻ ngay khi máy kia kết nối. Desktop có thể vẫn hỏi chọn màn hình một lần."),
+    ("Accepting the incoming connection automatically…", "Đang tự chấp nhận kết nối đến…"),
     ("Asks GitHub at startup and every 12 hours whether a newer LinuxViewer release exists.", "Hỏi GitHub khi mở ứng dụng và mỗi 12 giờ xem đã có bản LinuxViewer mới chưa."),
 ];

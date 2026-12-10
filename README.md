@@ -17,6 +17,8 @@
    để dùng bàn phím và chuột.
 2. **Cho người khác điều khiển máy này**: bấm **Bắt đầu chia sẻ máy này**, gửi ID và mật khẩu hiện ra cho người kia.
    Mỗi yêu cầu kết nối đều phải được bạn chấp thuận; desktop sẽ hỏi chọn màn hình cần chia sẻ.
+   Trong **Cài đặt → Chia sẻ máy tính này** có thể bật *Tự bắt đầu chia sẻ khi mở LinuxViewer* và chọn
+   *Kết nối đến*: **Cho phép xem** hoặc **Cho phép điều khiển** để chấp nhận ngay, không hiện hộp thoại hỏi.
 3. Lần đầu đăng ký, UltraViewer có thể hiện cửa sổ **Xác minh máy tính này** (captcha). Thường cửa sổ tự đóng
    sau vài giây. Nếu được hỏi, nhập mã trong ảnh rồi bấm Confirm.
 4. Khi có phiên bản mới, một dải thông báo **Đã có LinuxViewer x.y.z** hiện trên màn hình chính (kèm thông báo

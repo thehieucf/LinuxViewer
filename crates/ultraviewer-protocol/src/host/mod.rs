@@ -827,7 +827,13 @@ impl HostActor {
         } else if (tag == "11" || tag == "17") && self.registered {
             self.emit(HostEvent::Status("Preparing the incoming connection…".into())).await;
             log::debug!("relay request {:?} defaults {:?} / {:?}", String::from_utf8_lossy(payload), self.default_relay_addresses, self.default_relay_hostnames);
-            let request = messages::request(payload, &self.default_relay_addresses, &self.default_relay_hostnames)?;
+            // Without a list, a viewer that reconnects within seconds reuses
+            // the relay of its previous request.
+            let (addresses, hostnames) = match &self.relay_request {
+                Some(current) if self.default_relay_addresses.is_empty() => (current.address.to_string(), current.hostname.clone()),
+                _ => (self.default_relay_addresses.clone(), self.default_relay_hostnames.clone()),
+            };
+            let request = messages::request(payload, &addresses, &hostnames)?;
             log::debug!("relay request parsed: {request:?}");
             if self.relay_request.as_ref() == Some(&request) && self.relay_address.is_some() {
                 self.advertise_relay().await?;

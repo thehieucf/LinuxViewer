@@ -2,7 +2,8 @@
 //! reports frames, chats, and optionally sends one pointer move.
 //!
 //! Run with: VIEWER_MAC=02A1B2C3D4E5 cargo run -p ultraviewer-protocol --example viewer_demo -- <id> <password>
-//! Set VIEWER_MOVE=x,y to send a pointer move after the first frame.
+//! Set VIEWER_MOVE=x,y to send a pointer move after the first frame, and
+//! VIEWER_RELAY_ONLY=1 to skip the direct LAN connection.
 
 use std::time::Duration;
 
@@ -64,7 +65,9 @@ async fn main() {
         Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?))
     });
     let mac = std::env::var("VIEWER_MAC").unwrap_or_else(|_| "02A1B2C3D4E5".into());
-    let mut streams = session::connect(SessionConfiguration::new(registration(mac), 1920, 1080, "viewer-demo"), &id, &password).unwrap();
+    let mut configuration = SessionConfiguration::new(registration(mac), 1920, 1080, "viewer-demo");
+    configuration.enable_lan_direct = std::env::var_os("VIEWER_RELAY_ONLY").is_none();
+    let mut streams = session::connect(configuration, &id, &password).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
     let mut frames = 0;
     let mut moved = false;

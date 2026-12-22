@@ -45,6 +45,10 @@ pub struct SessionConfiguration {
     /// sharing registration instead of registering the same ID twice (the
     /// service routes incoming requests to the newest registration).
     pub shared_command: Option<crate::host::CommandPort>,
+    /// Relays to request when the assigned one has an expired certificate.
+    pub fallback_relays: Vec<String>,
+    /// Pause before requesting one of them; see [`crate::relays::CHANGE_DELAY`].
+    pub relay_change_delay: Duration,
 }
 
 impl SessionConfiguration {
@@ -58,6 +62,8 @@ impl SessionConfiguration {
             display_name: display_name.into(),
             enable_lan_direct: true,
             shared_command: None,
+            fallback_relays: crate::relays::FALLBACK_RELAYS.iter().map(ToString::to_string).collect(),
+            relay_change_delay: crate::relays::CHANGE_DELAY,
         }
     }
 }
@@ -297,6 +303,8 @@ pub fn connect(configuration: SessionConfiguration, partner_id: &str, password: 
         direct_window: None,
         relay_ready: false,
         relay_failed: false,
+        relay_change_cause: None,
+        relay_changes: 0,
         relay_initialization_suspended: false,
         pending_relay_initialization: None,
         deadline: None,
@@ -363,6 +371,8 @@ enum Inbox {
     CommandReader(ReaderEvent),
     PeerOpened(u64, Result<Connection, TransportError>),
     PeerReader(u64, ReaderEvent),
+    /// The relay to request after the assigned one failed, if any is usable.
+    FallbackRelay(u64, Option<String>),
     Direct(u64, DirectEvent),
 }
 
@@ -373,6 +383,8 @@ struct PendingRelayInitialization {
     port: u16,
 }
 
+/// Relay changes tried before the original certificate error is reported.
+const MAXIMUM_RELAY_CHANGES: u32 = 3;
 const COMMAND_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Decoded frames after which earlier screen failures no longer count.
 const GOOD_FRAMES_FORGIVING_SCREEN_FAILURES: u32 = 100;
@@ -405,6 +417,9 @@ struct Actor {
     direct_window: Option<Instant>,
     relay_ready: bool,
     relay_failed: bool,
+    /// Why the assigned relay was given up; set once a relay change started.
+    relay_change_cause: Option<SessionError>,
+    relay_changes: u32,
     relay_initialization_suspended: bool,
     pending_relay_initialization: Option<PendingRelayInitialization>,
     deadline: Option<Instant>,
@@ -717,6 +732,20 @@ impl Actor {
                     }
                 }
             }
+            Inbox::FallbackRelay(id, relay) => {
+                if id != self.peer_id || self.phase != Phase::Lookup {
+                    return;
+                }
+                if let Some(relay) = &relay {
+                    log::info!("requesting relay {relay} instead");
+                    self.configuration.fallback_relays.retain(|other| other != relay);
+                }
+                // Without a usable fallback the service may still assign a
+                // different relay by itself.
+                if let Err(error) = self.send_lookup(relay.unwrap_or_default(), None).await {
+                    self.finish(Some(error)).await;
+                }
+            }
             Inbox::Direct(generation, event) => {
                 if generation == self.direct_generation {
                     self.consume_direct(event).await;
@@ -798,10 +827,19 @@ impl Actor {
             return Ok(());
         }
         log::info!("viewer registered as {} (public {}:{})", reply.assigned_id_text(), reply.public_address, reply.public_port);
+        log::debug!("relays offered at registration: {:?} / {:?}", reply.ping_list(), reply.ping_host_name_list());
         self.diagnostics.registration_accepted = true;
         self.phase = Phase::Lookup;
         self.emit(SessionEvent::Status("Finding the remote computer…".into())).await?;
         let direct_details = self.prepare_lan_direct(&reply).await;
+        self.registration_reply = Some(reply);
+        self.send_lookup(String::new(), direct_details).await
+    }
+
+    /// Asks the service for a route to the partner, over `fixed_relay` when
+    /// it is not empty.
+    async fn send_lookup(&mut self, fixed_relay: String, direct_details: Option<DirectDetails>) -> Result<(), SessionError> {
+        let reply = self.registration_reply.as_ref().ok_or(SessionError::NotConnected)?;
         let config = &self.configuration;
         let lookup = LookupRequest {
             target_id: self.target_id.clone(),
@@ -818,10 +856,9 @@ impl Actor {
             payment_type_text: "0".into(),
             date_time_offset_minutes: local_utc_offset_minutes(),
             object_dictionary_count: 1,
-            fixed_ping_list: String::new(),
+            fixed_ping_list: fixed_relay,
             direct_details,
         };
-        self.registration_reply = Some(reply);
         let plaintext = lookup.encode()?;
         self.arm_deadline();
         match self.configuration.shared_command.clone() {
@@ -854,12 +891,16 @@ impl Actor {
         if reply.status == 2 {
             return Err(SessionError::WrongPassword);
         }
+        if reply.status != 1 && self.relay_change_cause.is_some() {
+            return self.change_relay().await;
+        }
         let info = reply.peer_info()?.ok_or(SessionError::LookupRejected(reply.status))?;
         let address = RelayIPv4Address::parse(&info.public_ip).map_err(|_| SessionError::InvalidLookupRoute)?;
         let port = u16::try_from(info.target_tcp_port).ok().filter(|&p| p != 0).ok_or(SessionError::InvalidLookupRoute)?;
         if info.relay_ip.is_empty() {
             return Err(SessionError::InvalidLookupRoute);
         }
+        log::debug!("lookup assigned relay {:?} ({:?})", info.relay_ip, info.relay_hostname);
         self.peer_info = Some(info.clone());
         self.target_address = Some(address);
         self.target_port = Some(port);
@@ -1083,6 +1124,38 @@ impl Actor {
         })
     }
 
+    /// Looks the partner up again on another relay whose certificate passes
+    /// full verification. The LAN shortcut is not renegotiated.
+    async fn change_relay(&mut self) -> Result<(), SessionError> {
+        if self.relay_changes >= MAXIMUM_RELAY_CHANGES {
+            return Err(self.relay_change_cause.clone().unwrap_or(SessionError::Closed));
+        }
+        self.relay_changes += 1;
+        self.phase = Phase::Lookup;
+        self.relay_failed = false;
+        self.direct = None;
+        self.direct_generation += 1;
+        self.direct_state = LanDirectUpgradeState::default();
+        self.direct_window = None;
+        // A late reply to the previous lookup must not be mistaken for this one.
+        self.correlation = rand::thread_rng().gen_range(1..=i32::MAX);
+        self.arm_deadline();
+        self.emit(SessionEvent::Status("Switching to another UltraViewer relay…".into())).await?;
+        if let Some(info) = &self.peer_info {
+            self.configuration.fallback_relays.retain(|relay| *relay != info.relay_ip);
+        }
+        let relays = self.configuration.fallback_relays.clone();
+        let port = self.configuration.listener_port;
+        let id = self.peer_id;
+        let delay = self.configuration.relay_change_delay;
+        let inbox = self.inbox.clone();
+        tokio::spawn(async move {
+            let (relay, ()) = tokio::join!(crate::relays::fastest_trusted(relays, port), tokio::time::sleep(delay));
+            let _ = inbox.send(Inbox::FallbackRelay(id, relay)).await;
+        });
+        Ok(())
+    }
+
     fn relay_ended<'a>(&'a mut self, error: SessionError) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if self.phase == Phase::Closed {
@@ -1093,6 +1166,15 @@ impl Actor {
             self.peer = None;
             self.peer_id += 1;
             if self.direct_state.selected.is_some() || self.direct_state.login_candidate.is_some() {
+                return;
+            }
+            let expired = matches!(error, SessionError::Transport(TransportError::CertificateExpired(_)));
+            if self.phase == Phase::Login && !self.diagnostics.peer_transport_opened && (expired || self.relay_change_cause.is_some()) {
+                log::warn!("relay unusable: {error}");
+                self.relay_change_cause.get_or_insert(error);
+                if let Err(error) = self.change_relay().await {
+                    self.finish(Some(error)).await;
+                }
                 return;
             }
             self.finish(Some(error)).await;
@@ -1640,5 +1722,151 @@ pub fn local_utc_offset_minutes() -> i32 {
             return 0;
         }
         (tm.tm_gmtoff / 60) as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{self, FrameDecoder};
+    use crate::relay::HttpPreambleDecoder;
+    use crate::tls::tests::{accept, trusted_acceptor};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_openssl::SslStream;
+
+    /// The service's side of one connection.
+    struct Peer {
+        stream: SslStream<TcpStream>,
+        preamble: HttpPreambleDecoder,
+        decoder: FrameDecoder,
+        frames: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl Peer {
+        async fn new(mut stream: SslStream<TcpStream>) -> Self {
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            Self { stream, preamble: HttpPreambleDecoder::default(), decoder: FrameDecoder::new(1 << 20), frames: Default::default() }
+        }
+
+        async fn receive(&mut self) -> Vec<u8> {
+            while self.frames.is_empty() {
+                let mut buffer = [0u8; 4096];
+                let read = tokio::time::timeout(Duration::from_secs(10), self.stream.read(&mut buffer));
+                let count = read.await.expect("the viewer sent nothing").unwrap();
+                assert!(count > 0, "the viewer closed the connection");
+                let bytes = self.preamble.append(&buffer[..count]).unwrap();
+                self.frames.extend(self.decoder.append(bytes).unwrap());
+            }
+            self.frames.pop_front().unwrap()
+        }
+
+        /// The fields of the next encrypted command.
+        async fn command(&mut self) -> Vec<String> {
+            let frame = self.receive().await;
+            let plaintext = LegacyCommandCipher::desktop_server_commands().decrypt(&frame[2..]).unwrap();
+            String::from_utf8(plaintext).unwrap().split(':').map(String::from).collect()
+        }
+
+        async fn reply(&mut self, text: &str) {
+            let frame = frame::encode(&encode_system(text.as_bytes(), None)).unwrap();
+            self.stream.write_all(&frame).await.unwrap();
+        }
+
+        async fn assign_relay(&mut self, lookup: &[String], relay: &str) {
+            self.reply(&format!("8:1:0:127.0.0.1:127.0.0.1:0:0:1::4242:{relay}:{relay}:0:-2::0:{}", lookup[9])).await;
+        }
+    }
+
+    fn registration() -> ClientRegistrationRequest {
+        ClientRegistrationRequest {
+            device_identity: "0".repeat(32),
+            password: "12345678".into(),
+            local_address: RelayIPv4Address::from_octets([127, 0, 0, 1]),
+            computer_name_utf8_base64: "dGVzdA==".into(),
+            client_version: crate::CLIENT_VERSION.into(),
+            mac_address: "02A1B2C3D4E5".into(),
+            disk_identity: String::new(),
+            operating_system: "0|6|0|0|0|0".into(),
+            installer_referral: 0,
+            custom_password: String::new(),
+            uses_proxy: false,
+            quick_support_metadata: String::new(),
+            user_name_wire_value: "test".into(),
+            active_session_id: 0,
+            process_session_id: 0,
+            preferred_id_text: "0".into(),
+            referral_id_text: "0".into(),
+            automatic_update: 0,
+            system_folder_creation_ticks: "0".into(),
+            program_files_creation_ticks: "0".into(),
+            system_volume_information_creation_ticks: "0".into(),
+            license_context1: String::new(),
+            license_context2: String::new(),
+            captcha_token: String::new(),
+        }
+    }
+
+    /// Starts a session against a service on 127.0.0.1 that assigns the
+    /// expired relay 127.0.0.2, and returns it after that first lookup.
+    async fn session_on_expired_relay(fallback_relays: &[&str]) -> (SessionStreams, Peer, (TcpListener, openssl::ssl::SslAcceptor)) {
+        let valid = trusted_acceptor(COMMAND_HOST, "20990101000000Z");
+        let expired = trusted_acceptor(COMMAND_HOST, "20210203000000Z");
+        let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = service.local_addr().unwrap().port();
+        for address in ["127.0.0.2", "127.0.0.4"] {
+            let listener = TcpListener::bind((address, port)).await.unwrap();
+            let expired = expired.clone();
+            tokio::spawn(async move { accept(&listener, &expired).await });
+        }
+        let usable = TcpListener::bind(("127.0.0.3", port)).await.unwrap();
+        let mut configuration = SessionConfiguration::new(registration(), 1920, 1080, "test");
+        configuration.command_host = "127.0.0.1".into();
+        configuration.listener_port = port;
+        configuration.enable_lan_direct = false;
+        configuration.relay_change_delay = Duration::ZERO;
+        configuration.fallback_relays = fallback_relays.iter().map(ToString::to_string).collect();
+        let streams = connect(configuration, "123456", "secret").unwrap();
+        let mut service = Peer::new(accept(&service, &valid).await).await;
+        service.receive().await;
+        service.reply("3:4000:777:127.0.0.1::0::-1:::token").await;
+        let lookup = service.command().await;
+        assert_eq!(lookup[15], "", "the first lookup leaves the relay to the service");
+        service.assign_relay(&lookup, "127.0.0.2").await;
+        (streams, service, (usable, valid))
+    }
+
+    #[tokio::test]
+    async fn expired_relay_is_replaced_by_a_trusted_one() {
+        let (_streams, mut service, relay) = session_on_expired_relay(&["127.0.0.2", "127.0.0.4", "127.0.0.3"]).await;
+        let (relay, valid) = relay;
+        // The probe, then the session itself once the service agrees.
+        let probe = tokio::spawn(async move {
+            drop(accept(&relay, &valid).await);
+            Peer::new(accept(&relay, &valid).await).await
+        });
+        let lookup = service.command().await;
+        assert_eq!(lookup[15], "127.0.0.3");
+        service.assign_relay(&lookup, "127.0.0.3").await;
+        let login = probe.await.unwrap().receive().await;
+        assert!(matches!(RelayEnvelope::decode(&login), Ok(RelayEnvelope::Forward { port: 4242, .. })));
+    }
+
+    #[tokio::test]
+    async fn original_error_is_reported_when_no_relay_is_usable() {
+        let (mut streams, mut service, (usable, _)) = session_on_expired_relay(&["127.0.0.4"]).await;
+        let port = usable.local_addr().unwrap().port();
+        for _ in 0..MAXIMUM_RELAY_CHANGES {
+            let lookup = service.command().await;
+            assert_eq!(lookup[15], "", "an expired fallback must never be requested");
+            service.reply(&format!("8:11:{}", lookup[9])).await;
+        }
+        loop {
+            if let SessionEvent::Closed(error) = streams.events.recv().await.unwrap() {
+                let expected = format!("{COMMAND_HOST} (127.0.0.2:{port}), Feb  3 00:00:00 2021 GMT");
+                assert_eq!(error, Some(SessionError::Transport(TransportError::CertificateExpired(expected))));
+                break;
+            }
+        }
     }
 }

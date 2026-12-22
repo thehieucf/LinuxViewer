@@ -260,7 +260,7 @@ async fn http_get(url: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openssl::asn1::Asn1Time;
     use openssl::hash::MessageDigest;
@@ -269,42 +269,57 @@ mod tests {
     use openssl::ssl::SslAcceptor;
     use openssl::x509::extension::SubjectAlternativeName;
     use openssl::x509::X509NameBuilder;
+    use tokio::net::TcpListener;
 
-    #[tokio::test]
-    async fn expired_certificate_names_the_server_and_date() {
+    /// A TLS server identity for `name` that this process trusts, so that
+    /// `not_after` alone decides whether it is accepted.
+    pub(crate) fn trusted_acceptor(name: &str, not_after: &str) -> SslAcceptor {
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "relay.test").unwrap();
-        let name = name.build();
+        let mut subject = X509NameBuilder::new().unwrap();
+        // Unique, or the shared trust store confuses certificates of parallel tests.
+        static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        subject.append_entry_by_text("CN", &format!("test {serial}")).unwrap();
+        let subject = subject.build();
         let mut builder = X509::builder().unwrap();
         builder.set_version(2).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
+        builder.set_subject_name(&subject).unwrap();
+        builder.set_issuer_name(&subject).unwrap();
         builder.set_pubkey(&key).unwrap();
         builder.set_not_before(&Asn1Time::from_str("20200101000000Z").unwrap()).unwrap();
-        builder.set_not_after(&Asn1Time::from_str("20210203000000Z").unwrap()).unwrap();
-        let san = SubjectAlternativeName::new().dns("relay.test").build(&builder.x509v3_context(None, None)).unwrap();
+        builder.set_not_after(&Asn1Time::from_str(not_after).unwrap()).unwrap();
+        let san = SubjectAlternativeName::new().dns(name).build(&builder.x509v3_context(None, None)).unwrap();
         builder.append_extension(san).unwrap();
         builder.sign(&key, MessageDigest::sha256()).unwrap();
         let certificate = builder.build();
         {
-            // Trusted here, so that expiry is the only problem left.
             let mut state = state().lock().unwrap();
             state.intermediates.push(certificate.to_der().unwrap());
             state.connector = None;
         }
-
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
         acceptor.set_private_key(&key).unwrap();
         acceptor.set_certificate(&certificate).unwrap();
-        let acceptor = acceptor.build();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        acceptor.build()
+    }
+
+    /// The next connection that completes the TLS handshake.
+    pub(crate) async fn accept(listener: &TcpListener, acceptor: &SslAcceptor) -> SslStream<TcpStream> {
+        loop {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut stream = SslStream::new(Ssl::new(acceptor.context()).unwrap(), tcp).unwrap();
-            let _ = Pin::new(&mut stream).accept().await;
-        });
+            if Pin::new(&mut stream).accept().await.is_ok() {
+                return stream;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_certificate_names_the_server_and_date() {
+        let acceptor = trusted_acceptor("relay.test", "20210203000000Z");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { accept(&listener, &acceptor).await });
 
         let open = || async { Ok(TcpStream::connect(address).await?) };
         let error = connect(open, "ultraviewer", "relay.test").await.err().unwrap();

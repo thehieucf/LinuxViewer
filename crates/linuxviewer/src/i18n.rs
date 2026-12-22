@@ -347,6 +347,7 @@ static VIETNAMESE: &[(&str, &str)] = &[
     ("The network connection failed: {}", "Kết nối mạng thất bại: {}"),
     ("The relay sent an oversized HTTP header.", "Máy chủ chuyển tiếp gửi phần đầu HTTP quá lớn."),
     ("Getting this computer's UltraViewer ID…", "Đang lấy ID UltraViewer của máy này…"),
+    ("Switching to another UltraViewer relay…", "Đang chuyển sang máy chủ chuyển tiếp UltraViewer khác…"),
     ("Preparing the incoming connection…", "Đang chuẩn bị kết nối đến…"),
     ("Waiting for the other computer's login…", "Đang chờ máy kia đăng nhập…"),
     ("The remote viewer needs modern 16-bit screen mode.", "Máy xem cần dùng chế độ màn hình 16 bit hiện đại."),

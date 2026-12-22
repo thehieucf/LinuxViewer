@@ -21,6 +21,7 @@ pub mod lookup;
 pub mod multipart;
 pub mod registration;
 pub mod relay;
+pub mod relays;
 pub mod screen;
 pub mod session;
 pub mod transport;

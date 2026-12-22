@@ -50,6 +50,8 @@ pub fn tr(key: &str) -> String {
         for (prefix, suffix, format) in [
             ("UltraViewer declined the partner lookup (code ", ").", "UltraViewer declined the partner lookup (code {})."),
             ("The secure UltraViewer connection failed: ", "", "The secure UltraViewer connection failed: {}"),
+            ("The UltraViewer server's security certificate has expired. Server and expiry date: ", "",
+             "The UltraViewer server's security certificate has expired. Server and expiry date: {}"),
             ("The network connection failed: ", "", "The network connection failed: {}"),
             ("The remote computer sent an invalid message: ", "", "The remote computer sent an invalid message: {}"),
             ("The incoming connection sent an invalid message: ", "", "The incoming connection sent an invalid message: {}"),
@@ -340,6 +342,8 @@ static VIETNAMESE: &[(&str, &str)] = &[
     ("The UltraViewer service address is invalid.", "Địa chỉ dịch vụ UltraViewer không hợp lệ."),
     ("The UltraViewer service address could not be resolved. Check the connection and try again.", "Không phân giải được địa chỉ dịch vụ UltraViewer. Kiểm tra kết nối mạng rồi thử lại."),
     ("The secure UltraViewer connection failed: {}", "Kết nối bảo mật tới UltraViewer thất bại: {}"),
+    ("The UltraViewer server's security certificate has expired. Server and expiry date: {}",
+     "Chứng chỉ bảo mật của máy chủ UltraViewer đã hết hạn. Máy chủ và ngày hết hạn: {}"),
     ("The network connection failed: {}", "Kết nối mạng thất bại: {}"),
     ("The relay sent an oversized HTTP header.", "Máy chủ chuyển tiếp gửi phần đầu HTTP quá lớn."),
     ("Getting this computer's UltraViewer ID…", "Đang lấy ID UltraViewer của máy này…"),

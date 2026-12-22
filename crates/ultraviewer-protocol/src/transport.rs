@@ -39,6 +39,9 @@ pub enum TransportError {
     NoIpv4Addresses,
     #[error("The secure UltraViewer connection failed: {0}")]
     Tls(String),
+    /// Server name, address and expiry date of the rejected certificate.
+    #[error("The UltraViewer server's security certificate has expired. Server and expiry date: {0}")]
+    CertificateExpired(String),
     #[error("The network connection failed: {0}")]
     Io(String),
     #[error("The relay sent an invalid frame: {0}")]

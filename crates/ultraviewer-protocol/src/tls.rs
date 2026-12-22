@@ -25,6 +25,9 @@ use crate::transport::TransportError;
 
 static BUNDLED_INTERMEDIATES: &[u8] = include_bytes!("../resources/intermediates.pem");
 
+/// OpenSSL's X509_V_ERR_CERT_HAS_EXPIRED.
+const CERT_HAS_EXPIRED: i32 = 10;
+
 struct State {
     connector: Option<SslConnector>,
     /// DER of every extra intermediate, bundled or fetched.
@@ -114,11 +117,17 @@ fn session(server_name: &str, certificate_name: &str) -> Result<Ssl, TransportEr
 }
 
 async fn handshake(tcp: TcpStream, server_name: &str, certificate_name: &str) -> Result<SslStream<TcpStream>, (TransportError, Option<X509>)> {
+    let server = match tcp.peer_addr() {
+        Ok(address) => format!("{certificate_name} ({address})"),
+        Err(_) => certificate_name.to_string(),
+    };
     let mut ssl = session(server_name, certificate_name).map_err(|e| (e, None))?;
     // Remember the leaf when its issuer is missing locally; the handshake
     // still fails exactly as OpenSSL decided.
     let missing_leaf: Arc<Mutex<Option<X509>>> = Arc::default();
     let captured = missing_leaf.clone();
+    let expiry: Arc<Mutex<Option<String>>> = Arc::default();
+    let captured_expiry = expiry.clone();
     ssl.set_verify_callback(SslVerifyMode::PEER, move |preverified, context| {
         let raw = context.error().as_raw();
         if !preverified && (raw == 20 || raw == 21) {
@@ -128,16 +137,24 @@ async fn handshake(tcp: TcpStream, server_name: &str, certificate_name: &str) ->
                 }
             }
         }
+        if !preverified && raw == CERT_HAS_EXPIRED {
+            if let Some(certificate) = context.current_cert() {
+                *captured_expiry.lock().unwrap_or_else(|e| e.into_inner()) = Some(certificate.not_after().to_string());
+            }
+        }
         preverified
     });
     let mut stream = SslStream::new(ssl, tcp).map_err(|e| (TransportError::Tls(e.to_string()), None))?;
     match Pin::new(&mut stream).connect().await {
         Ok(()) => Ok(stream),
         Err(error) => {
+            if let Some(expiry) = expiry.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err((TransportError::CertificateExpired(format!("{server}, {expiry}")), None));
+            }
             let result = stream.ssl().verify_result();
             let message = if result.as_raw() != 0 { format!("{} ({error})", result.error_string()) } else { error.to_string() };
             let leaf = missing_leaf.lock().unwrap_or_else(|e| e.into_inner()).take();
-            Err((TransportError::Tls(message), leaf))
+            Err((TransportError::Tls(format!("{server}: {message}")), leaf))
         }
     }
 }
@@ -240,4 +257,57 @@ async fn http_get(url: &str) -> Option<Vec<u8>> {
         Some(response[split + 4..].to_vec())
     };
     tokio::time::timeout(Duration::from_secs(8), fetch).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::rsa::Rsa;
+    use openssl::ssl::SslAcceptor;
+    use openssl::x509::extension::SubjectAlternativeName;
+    use openssl::x509::X509NameBuilder;
+
+    #[tokio::test]
+    async fn expired_certificate_names_the_server_and_date() {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "relay.test").unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder.set_not_before(&Asn1Time::from_str("20200101000000Z").unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::from_str("20210203000000Z").unwrap()).unwrap();
+        let san = SubjectAlternativeName::new().dns("relay.test").build(&builder.x509v3_context(None, None)).unwrap();
+        builder.append_extension(san).unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        let certificate = builder.build();
+        {
+            // Trusted here, so that expiry is the only problem left.
+            let mut state = state().lock().unwrap();
+            state.intermediates.push(certificate.to_der().unwrap());
+            state.connector = None;
+        }
+
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.set_certificate(&certificate).unwrap();
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = SslStream::new(Ssl::new(acceptor.context()).unwrap(), tcp).unwrap();
+            let _ = Pin::new(&mut stream).accept().await;
+        });
+
+        let open = || async { Ok(TcpStream::connect(address).await?) };
+        let error = connect(open, "ultraviewer", "relay.test").await.err().unwrap();
+        assert_eq!(error, TransportError::CertificateExpired(format!("relay.test ({address}), Feb  3 00:00:00 2021 GMT")));
+    }
 }
